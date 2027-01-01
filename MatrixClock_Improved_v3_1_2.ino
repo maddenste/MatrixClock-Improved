@@ -443,6 +443,8 @@ String escapeHtml(const String& value);
 String escapeJson(const String& value);
 void sendDeviceInfoMarkup();
 void max7219_set_brightness(unsigned short br);
+void applyBrightnessSetting(uint8_t level);
+void serviceBrightness();
 
 void onDisplayTick() { displayTickDue = true; }
 
@@ -503,6 +505,10 @@ struct ClockSettings {
 };
 
 ClockSettings settings;
+
+// Stored brightness levels. 1-5 keep their original meaning (20%-100%) so
+// existing EEPROM settings stay valid; 6-9 are the added 15%, 10%, 5% and 1%.
+const uint8_t BRIGHTNESS_LEVEL_MAX = 9;
 static_assert(sizeof(settings.timezone) == 32 &&
               sizeof(settings.customTimezone) == MatrixClockTimezone::RULE_CAPACITY,
               "Timezone migration must match the existing EEPROM field sizes");
@@ -531,6 +537,28 @@ static_assert(sizeof(LiveDisplaySettings) == 12,
 static_assert(LIVE_DISPLAY_SETTINGS_OFFSET >= sizeof(ClockSettings) + 24,
               "Live display settings must not overlap drift calibration");
 LiveDisplaySettings liveDisplaySettings = {};
+
+// Optional daily brightness window, kept in its own record in the spare space
+// between the live-display and authentication records.
+const uint32_t NIGHT_BRIGHTNESS_MAGIC = 0x4D434E42; // "MCNB"
+const uint8_t NIGHT_BRIGHTNESS_VERSION = 1;
+const uint16_t NIGHT_BRIGHTNESS_OFFSET = 376;
+struct NightBrightnessSettings {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t enabled;
+    uint8_t level;
+    uint8_t reserved;
+    uint16_t startMinute; // minutes after local midnight, inclusive
+    uint16_t endMinute;   // minutes after local midnight, exclusive
+    uint32_t checksum;
+};
+static_assert(sizeof(NightBrightnessSettings) == 16,
+              "Night brightness layout must remain stable");
+static_assert(NIGHT_BRIGHTNESS_OFFSET >=
+                  LIVE_DISPLAY_SETTINGS_OFFSET + sizeof(LiveDisplaySettings),
+              "Night brightness must not overlap live display settings");
+NightBrightnessSettings nightBrightness = {};
 
 // Keep the Arduino sketch preprocessor from emitting this prototype before
 // LiveDisplaySettings has been declared.
@@ -711,6 +739,8 @@ static_assert(DRIFT_CALIBRATION_OFFSET + sizeof(DriftCalibration) <= AUTH_OFFSET
               "Calibration must not overlap authentication");
 static_assert(AUTH_OFFSET + sizeof(AuthSettings) <= PRODUCT_MARKER_OFFSET,
               "Authentication record must fit before product marker");
+static_assert(NIGHT_BRIGHTNESS_OFFSET + sizeof(NightBrightnessSettings) <= AUTH_OFFSET,
+              "Night brightness must not overlap authentication");
 static_assert(LIVE_DISPLAY_SETTINGS_OFFSET + sizeof(LiveDisplaySettings) <= AUTH_OFFSET,
               "Live display settings must fit before authentication");
 AuthSettings authSettings = {};
@@ -1064,7 +1094,7 @@ void loadSettings() {
         settings.utcOffset = 0;
         settingsChanged = true;
     }
-    if (settings.brightness < 1 || settings.brightness > 5) {
+    if (settings.brightness < 1 || settings.brightness > BRIGHTNESS_LEVEL_MAX) {
         settings.brightness = 5;
         settingsChanged = true;
     }
@@ -1134,6 +1164,86 @@ uint32_t liveDisplaySettingsChecksum(const LiveDisplaySettings& source) {
         hash *= 16777619UL;
     }
     return hash;
+}
+
+namespace NightSchedule {
+constexpr bool contains(uint16_t start, uint16_t end, uint16_t now) {
+    return start == end ? false
+         : start < end  ? (now >= start && now < end)
+                        : (now >= start || now < end); // crosses midnight
+}
+constexpr bool digit(char c) { return c >= '0' && c <= '9'; }
+// Strict "HH:MM" as sent by <input type='time'>; returns -1 if invalid.
+constexpr int parse(const char* t) {
+    return digit(t[0]) && digit(t[1]) && t[2] == ':' &&
+           digit(t[3]) && digit(t[4]) && t[5] == '\0' &&
+           (t[0] - '0') * 10 + (t[1] - '0') < 24 && t[3] < '6'
+        ? ((t[0] - '0') * 10 + (t[1] - '0')) * 60 + (t[3] - '0') * 10 + (t[4] - '0')
+        : -1;
+}
+static_assert(parse("22:30") == 1350 && parse("09:00") == 540 &&
+              parse("00:00") == 0 && parse("23:59") == 1439, "valid times");
+static_assert(parse("") == -1 && parse("9:00") == -1 && parse("24:00") == -1 &&
+              parse("12:60") == -1 && parse("12:300") == -1 &&
+              parse("12-30") == -1, "invalid times");
+static_assert(!contains(1350, 540, 1349) && contains(1350, 540, 1350) &&
+              contains(1350, 540, 1439) && contains(1350, 540, 0) &&
+              contains(1350, 540, 539) && !contains(1350, 540, 540) &&
+              !contains(1350, 540, 720), "22:30 to 09:00");
+static_assert(!contains(780, 840, 779) && contains(780, 840, 780) &&
+              contains(780, 840, 839) && !contains(780, 840, 840), "13:00 to 14:00");
+static_assert(contains(1350, 0, 1439) && !contains(1350, 0, 0), "ends at midnight");
+static_assert(!contains(600, 600, 600), "equal times never match");
+}
+
+uint32_t nightBrightnessChecksum() {
+    const uint8_t* bytes = (const uint8_t*)&nightBrightness;
+    uint32_t hash = 2166136261UL; // FNV-1a over everything but the checksum
+    for (size_t i = 0; i < offsetof(NightBrightnessSettings, checksum); i++)
+        hash = (hash ^ bytes[i]) * 16777619UL;
+    return hash;
+}
+
+void prepareNightBrightness() {
+    nightBrightness.magic = NIGHT_BRIGHTNESS_MAGIC;
+    nightBrightness.version = NIGHT_BRIGHTNESS_VERSION;
+    nightBrightness.reserved = 0;
+    nightBrightness.checksum = nightBrightnessChecksum();
+}
+
+void loadNightBrightness() {
+    EEPROM.get(NIGHT_BRIGHTNESS_OFFSET, nightBrightness);
+    if (nightBrightness.magic == NIGHT_BRIGHTNESS_MAGIC &&
+        nightBrightness.version == NIGHT_BRIGHTNESS_VERSION &&
+        nightBrightness.enabled <= 1 &&
+        nightBrightness.level >= 1 && nightBrightness.level <= BRIGHTNESS_LEVEL_MAX &&
+        nightBrightness.startMinute < 1440 && nightBrightness.endMinute < 1440 &&
+        nightBrightness.checksum == nightBrightnessChecksum())
+        return;
+    // Defaults stay in RAM until the user saves display settings.
+    nightBrightness.enabled = 0;
+    nightBrightness.level = 8;           // 5%
+    nightBrightness.startMinute = 1350;  // 22:30
+    nightBrightness.endMinute = 540;     // 09:00
+    prepareNightBrightness();
+}
+
+// Uses the displayed local time, so timezone and DST changes are followed.
+bool nightBrightnessActive() {
+    return nightBrightness.enabled && !provisioningMode &&
+           NightSchedule::contains(nightBrightness.startMinute,
+                                   nightBrightness.endMinute,
+                                   currentHour24 * 60U + MEZ.min12);
+}
+
+// Cheap enough for every loop pass: the display is only written on a change.
+void serviceBrightness() {
+    static uint8_t appliedLevel = 0;
+    const uint8_t level = nightBrightnessActive() ? nightBrightness.level
+                                                  : settings.brightness;
+    if (level == appliedLevel) return;
+    applyBrightnessSetting(level);
+    appliedLevel = level;
 }
 
 void prepareLiveDisplaySettings() {
@@ -1569,6 +1679,22 @@ void appendWebOption(String& chunk, const char* value, const char* label,
         flushWebChunk(chunk);
 }
 
+void appendBrightnessOptions(String& chunk, uint8_t selected) {
+    static const uint8_t levels[] = { 9, 8, 7, 6, 1, 2, 3, 4, 5 };
+    static const char* const labels[] = { "1%", "5%", "10%", "15%", "20%",
+                                          "40%", "60%", "80%", "100%" };
+    for (uint8_t i = 0; i < sizeof(levels); i++) {
+        const char value[2] = { (char)('0' + levels[i]), '\0' };
+        appendWebOption(chunk, value, labels[i], selected == levels[i]);
+    }
+}
+
+void appendClockMinutes(String& chunk, uint16_t minutes) {
+    char text[6];
+    snprintf(text, sizeof(text), "%02u:%02u", (minutes / 60U) % 24U, minutes % 60U);
+    chunk += text;
+}
+
 void appendNumericWebOption(String& chunk, int value, const char* label,
                             bool selected) {
     char valueText[12];
@@ -1697,12 +1823,8 @@ void handleWebRoot() {
     pageChunk = F("<form method='POST' action='/save'>");
     flushWebChunk(pageChunk);
 
-    pageChunk += F("<fieldset id='displaySettings'><legend>Display settings <span style='display:inline-block;margin-left:.45em;padding:.18em .5em;border-radius:999px;font-size:.7em;vertical-align:middle;background:rgba(55,190,135,.16);color:#9cf0c8'>No reboot &middot; save below</span></legend><div class='inline-fields'><label>Brightness <select name='brightness'>");
-    appendWebOption(pageChunk, "1", "20%", settings.brightness == 1);
-    appendWebOption(pageChunk, "2", "40%", settings.brightness == 2);
-    appendWebOption(pageChunk, "3", "60%", settings.brightness == 3);
-    appendWebOption(pageChunk, "4", "80%", settings.brightness == 4);
-    appendWebOption(pageChunk, "5", "100%", settings.brightness == 5);
+    pageChunk += F("<fieldset id='displaySettings'><legend>Display settings <span style='display:inline-block;margin-left:.45em;padding:.18em .5em;border-radius:999px;font-size:.7em;vertical-align:middle;background:rgba(55,190,135,.16);color:#9cf0c8'>No reboot &middot; saved automatically</span></legend><div class='inline-fields'><label>Brightness <select name='brightness'>");
+    appendBrightnessOptions(pageChunk, settings.brightness);
     pageChunk += F("</select></label><label>Scroll speed <select name='scrollspeed'>");
     appendWebOption(pageChunk, "0", "Slow", settings.scrollSpeed == 0);
     appendWebOption(pageChunk, "1", "Fast", settings.scrollSpeed == 1);
@@ -1737,9 +1859,18 @@ void handleWebRoot() {
     appendWebOption(pageChunk, "1", "Green", liveDisplaySettings.colour == LIVE_DISPLAY_GREEN);
     appendWebOption(pageChunk, "3", "Blue", liveDisplaySettings.colour == LIVE_DISPLAY_BLUE);
     appendWebOption(pageChunk, "2", "White", liveDisplaySettings.colour == LIVE_DISPLAY_WHITE);
-    pageChunk += F("</select></label></div><button id='saveDisplaySettingsButton' type='button'>Save display settings (no reboot)</button><small id='displaySettingsStatus' class='api-status' aria-live='polite'></small></fieldset>");
+    pageChunk += F("</select></label></div><div class='inline-fields'><label>Scheduled brightness <select name='nighton'>");
+    appendWebOption(pageChunk, "0", "Off", !nightBrightness.enabled);
+    appendWebOption(pageChunk, "1", "On", nightBrightness.enabled);
+    pageChunk += F("</select></label><label>Brightness during schedule <select name='nightlevel'>");
+    appendBrightnessOptions(pageChunk, nightBrightness.level);
+    pageChunk += F("</select></label></div><div class='inline-fields'><label>From <input type='time' name='nightstart' value='");
+    appendClockMinutes(pageChunk, nightBrightness.startMinute);
+    pageChunk += F("'></label><label>Until <input type='time' name='nightend' value='");
+    appendClockMinutes(pageChunk, nightBrightness.endMinute);
+    pageChunk += F("'></label></div><small id='displaySettingsStatus' class='api-status' aria-live='polite'></small></fieldset>");
     flushWebChunk(pageChunk);
-    web.sendContent_P(PSTR("<script>(()=>{const box=document.getElementById('displaySettings'),status=document.getElementById('displaySettingsStatus'),controls=[...box.querySelectorAll('select')],displaySave=document.getElementById('saveDisplaySettingsButton');let clearStatus=0;controls.forEach(e=>e.dataset.saved=e.value);box.addEventListener('change',()=>{clearTimeout(clearStatus);status.textContent='Unsaved changes'});displaySave.addEventListener('click',async()=>{clearTimeout(clearStatus);const body=new URLSearchParams(),rebootSave=box.closest('form').querySelector(\"button[type='submit']\");controls.forEach(e=>{body.set(e.name,e.value);e.disabled=true});displaySave.disabled=true;if(rebootSave)rebootSave.disabled=true;status.textContent='Saving...';try{let r=await fetch('/display/settings',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});let x=await r.json();if(!r.ok)throw new Error(x.error||'Unable to save settings');controls.forEach(e=>e.dataset.saved=e.value);status.textContent='Settings saved'}catch(error){controls.forEach(e=>e.value=e.dataset.saved);status.textContent=error.message||'Unable to save settings'}finally{controls.forEach(e=>e.disabled=false);displaySave.disabled=false;if(rebootSave)rebootSave.disabled=false;clearStatus=setTimeout(()=>status.textContent='',2000)}});})();</script>"));
+    web.sendContent_P(PSTR("<script>(()=>{const box=document.getElementById('displaySettings'),status=document.getElementById('displaySettingsStatus'),controls=[...box.querySelectorAll('select,input')];let timer=0,clearStatus=0,busy=false,dirty=false;controls.forEach(e=>e.dataset.saved=e.value);const lock=v=>{const b=box.closest('form').querySelector('button[type=submit]');if(b)b.disabled=v};const save=async()=>{clearTimeout(timer);if(busy||!dirty)return;if(controls.some(e=>!e.value)){status.textContent='Enter both schedule times';lock(false);return}busy=true;dirty=false;const sent=controls.map(e=>e.value),body=new URLSearchParams();controls.forEach((e,i)=>body.set(e.name,sent[i]));status.textContent='Saving...';try{const r=await fetch('/display/settings',{method:'POST',keepalive:true,headers:{'Content-Type':'application/x-www-form-urlencoded'},body});const x=await r.json();if(!r.ok)throw new Error(x.error||'Unable to save settings');controls.forEach((e,i)=>e.dataset.saved=sent[i]);status.textContent=x.note||'Saved'}catch(error){if(!dirty)controls.forEach(e=>e.value=e.dataset.saved);status.textContent=error.message||'Unable to save settings'}finally{busy=false;if(dirty)save();else{lock(false);clearStatus=setTimeout(()=>status.textContent='',5000)}}};box.addEventListener('change',e=>{dirty=true;lock(true);clearTimeout(clearStatus);clearTimeout(timer);timer=setTimeout(save,e.target.type==='time'?800:100)});addEventListener('pagehide',save)})();</script>"));
 
     pageChunk = F("<fieldset><legend>Time settings <span style='display:inline-block;margin-left:.45em;padding:.18em .5em;border-radius:999px;font-size:.7em;vertical-align:middle;background:rgba(255,180,70,.16);color:#ffd28a'>Reboot required</span></legend><label>Time format <select name='format'>");
     appendWebOption(pageChunk, "24", "24-hour", settings.timeFormat == 24);
@@ -2259,7 +2390,7 @@ void handleDisplaySettingsSave() {
     uint8_t brightnessValue, scrollSpeedValue, colonBlinkValue;
     uint8_t transitionValue, scrollingValue, chronographValue, apiScrollValue;
     uint8_t liveDisplayColourValue;
-    if (!parseDisplaySetting("brightness", 1, 5, brightnessValue) ||
+    if (!parseDisplaySetting("brightness", 1, BRIGHTNESS_LEVEL_MAX, brightnessValue) ||
         !parseDisplaySetting("scrollspeed", 0, 1, scrollSpeedValue) ||
         !parseDisplaySetting("colonblink", 0, 1, colonBlinkValue) ||
         !parseDisplaySetting("transition", 0, 1, transitionValue) ||
@@ -2270,6 +2401,21 @@ void handleDisplaySettingsSave() {
                              LIVE_DISPLAY_BLUE, liveDisplayColourValue)) {
         web.send(400, "application/json", "{\"error\":\"Invalid display settings\"}");
         return;
+    }
+
+    // Schedule fields are optional so a page loaded before an update still works.
+    NightBrightnessSettings newNight = nightBrightness;
+    if (web.hasArg("nighton")) {
+        const int start = NightSchedule::parse(web.arg("nightstart").c_str());
+        const int end = NightSchedule::parse(web.arg("nightend").c_str());
+        if (!parseDisplaySetting("nighton", 0, 1, newNight.enabled) ||
+            !parseDisplaySetting("nightlevel", 1, BRIGHTNESS_LEVEL_MAX, newNight.level) ||
+            start < 0 || end < 0) {
+            web.send(400, "application/json", "{\"error\":\"Invalid brightness schedule\"}");
+            return;
+        }
+        newNight.startMinute = start;
+        newNight.endMinute = end;
     }
 
     // Changing layout or limit part-way through an active chronograph could
@@ -2283,6 +2429,7 @@ void handleDisplaySettingsSave() {
 
     const ClockSettings previousSettings = settings;
     const LiveDisplaySettings previousLiveDisplaySettings = liveDisplaySettings;
+    const NightBrightnessSettings previousNight = nightBrightness;
     settings.brightness = brightnessValue;
     settings.scrollSpeed = scrollSpeedValue;
     settings.clockColonBlink = colonBlinkValue;
@@ -2292,25 +2439,40 @@ void handleDisplaySettingsSave() {
     settings.apiScrollCount = apiScrollValue;
     liveDisplaySettings.colour = liveDisplayColourValue;
     prepareLiveDisplaySettings();
+    nightBrightness = newNight;
+    prepareNightBrightness();
 
-    max7219_set_brightness(settings.brightness * 3);
+    serviceBrightness();
     setDisplayTicker(apiBlockedByChronograph);
     EEPROM.put(0, settings);
     EEPROM.put(LIVE_DISPLAY_SETTINGS_OFFSET, liveDisplaySettings);
+    EEPROM.put(NIGHT_BRIGHTNESS_OFFSET, nightBrightness);
     if (!EEPROM.commit()) {
         settings = previousSettings;
         liveDisplaySettings = previousLiveDisplaySettings;
-        max7219_set_brightness(settings.brightness * 3);
+        nightBrightness = previousNight;
+        serviceBrightness();
         setDisplayTicker(apiBlockedByChronograph);
         EEPROM.put(0, settings);
         EEPROM.put(LIVE_DISPLAY_SETTINGS_OFFSET, liveDisplaySettings);
+        EEPROM.put(NIGHT_BRIGHTNESS_OFFSET, nightBrightness);
         EEPROM.commit();
         web.send(503, "application/json", "{\"error\":\"Unable to save settings\"}");
         return;
     }
 
     web.sendHeader("Cache-Control", "no-store");
-    web.send(200, "application/json", "{\"saved\":true}");
+    String reply = F("{\"saved\":true");
+    if (nightBrightnessActive()) {
+        reply += F(",\"note\":\"Saved. Scheduled brightness is active until ");
+        appendClockMinutes(reply, nightBrightness.endMinute);
+        reply += '"';
+    } else if (nightBrightness.enabled &&
+               nightBrightness.startMinute == nightBrightness.endMinute) {
+        reply += F(",\"note\":\"Saved. Start and end match, so the schedule will not run\"");
+    }
+    reply += '}';
+    web.send(200, "application/json", reply);
 }
 
 void handleStatus() {
@@ -2525,7 +2687,7 @@ void handleWebSave() {
     if (web.hasArg("restartminute"))
         settings.restartMinute = constrain(web.arg("restartminute").toInt(), 0, 55);
     if (web.hasArg("format")) settings.timeFormat = web.arg("format") == "12" ? 12 : 24;
-    if (web.hasArg("brightness")) settings.brightness = constrain(web.arg("brightness").toInt(), 1, 5);
+    if (web.hasArg("brightness")) settings.brightness = constrain(web.arg("brightness").toInt(), 1, BRIGHTNESS_LEVEL_MAX);
     if (web.hasArg("scroll")) settings.scrolling = constrain(web.arg("scroll").toInt(), 0, 3);
     if (web.hasArg("chronomode")) settings.chronographDisplayMode = constrain(web.arg("chronomode").toInt(), 0, 1);
     if (web.hasArg("colonblink")) settings.clockColonBlink = web.arg("colonblink") == "1" ? 1 : 0;
@@ -3607,6 +3769,73 @@ void max7219_set_brightness(unsigned short br)  //brightness MAX7219
         digitalWrite(CS, HIGH);
     }
 }
+//*********************************extra-dim levels*****************************************************************
+// The MAX7219 minimum (intensity 0) is a 1/32 duty cycle, about 3%. The 1%
+// level also switches all modules between normal operation and shutdown, which
+// keeps their display data. Lit for 1/3 of each period: 1/32 * 1/3 = ~1%.
+// If 1% shimmers on a particular clock, these two times are the ones to tune.
+const uint32_t DIM_LIT_US = 2000;
+const uint32_t DIM_DARK_US = 4000;
+const uint32_t DIM_RETRY_US = 100;
+const uint32_t DIM_TICKS_PER_US = 5; // 80 MHz APB clock / 16
+volatile bool dimLit = true;
+bool dimActive = false;
+
+// Runs from IRAM and uses only registers, because it can interrupt flash
+// operations.
+void IRAM_ATTR onDimTimer() {
+    // CS low means the main code is part-way through an SPI frame (possibly
+    // with the bit order reversed). Leave it alone and try again shortly.
+    if (!(GPO & (1UL << CS)) || (SPI1CMD & SPIBUSY)) {
+        timer1_write(DIM_RETRY_US * DIM_TICKS_PER_US);
+        return;
+    }
+    const bool lit = !dimLit;
+    const uint32_t words = lit ? 0x010C010CUL : 0x000C000CUL; // 0x0C, on/off
+    const uint32_t savedU1 = SPI1U1;
+    const uint32_t lengthMask = (SPIMMOSI << SPILMOSI) | (SPIMMISO << SPILMISO);
+    const uint32_t bits = anzMAX * 16 - 1;
+    static_assert(anzMAX == 4, "onDimTimer sends exactly four modules");
+    GPOC = 1UL << CS;
+    SPI1U1 = (savedU1 & ~lengthMask) | (bits << SPILMOSI) | (bits << SPILMISO);
+    SPI1W0 = words;
+    SPI1W1 = words;
+    SPI1CMD |= SPIBUSY;
+    while (SPI1CMD & SPIBUSY) {}
+    GPOS = 1UL << CS;
+    SPI1U1 = savedU1;
+    dimLit = lit;
+    timer1_write((lit ? DIM_LIT_US : DIM_DARK_US) * DIM_TICKS_PER_US);
+}
+
+void applyBrightnessSetting(uint8_t level) {
+    const bool dim = level == 9;
+    if (dimActive && !dim) {
+        timer1_disable();
+        timer1_detachInterrupt();
+        dimActive = false;
+        digitalWrite(CS, LOW);
+        delayMicroseconds(1);
+        for (uint8_t j = 0; j < anzMAX; j++) {
+            SPI.write(0x0C);  // leave shutdown
+            SPI.write(0x01);
+        }
+        digitalWrite(CS, HIGH);
+    }
+
+    if (level >= 1 && level <= 5) max7219_set_brightness(level * 3);
+    else if (level == 6) max7219_set_brightness(2);  // 5/32 = ~16%
+    else if (level == 7) max7219_set_brightness(1);  // 3/32 = ~9%
+    else max7219_set_brightness(0);                  // 1/32 = ~3%
+
+    if (dim && !dimActive) {
+        dimActive = true;
+        dimLit = true;
+        timer1_attachInterrupt(onDimTimer);
+        timer1_enable(TIM_DIV16, TIM_EDGE, TIM_SINGLE);
+        timer1_write(DIM_LIT_US * DIM_TICKS_PER_US);
+    }
+}
 //**************************************************************************************************
 void helpArr_init(void)  //helperarray init
 {
@@ -3991,12 +4220,14 @@ void setup() {
     max7219_init();
     loadSettings();
     loadLiveDisplaySettings();
+    loadNightBrightness();
     loadRebootSettings();
     loadAuthSettings();
     loadDriftCalibration();
-    max7219_set_brightness(settings.brightness * 3);// Map 1-5 levels to MAX7219 0-15
     rtc_init(SDA, SCL);
     configureTimezone(); // needed if a verified correction enters RTC holdover
+    rtc2mez();           // a night-time restart then starts at the scheduled level
+    serviceBrightness();
     clear_Display();
     refresh_display(); //take info into LEDarr
     //////////////////////////////////
@@ -4174,6 +4405,7 @@ void loop() {
         }
         apiBlockedByChronograph = chronographMode;
         web.handleClient();
+        serviceBrightness();
         bool restartTimeReached = scheduledRebootTimeReached();
         bool restartWanted = scheduledRebootWanted();
         if (!restartWanted) {

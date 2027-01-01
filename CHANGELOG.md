@@ -2,6 +2,15 @@
 
 All notable changes to MatrixClock Improved Firmware are documented here.
 
+## Unreleased
+
+- Add 1%, 5%, 10% and 15% brightness levels. Existing saved brightness
+  settings keep their meaning.
+- Save and apply display settings as soon as they are changed, replacing the
+  Save display settings button.
+- Add an optional daily brightness schedule, which may run past midnight. It
+  is off by default and stored in previously unused EEPROM space.
+
 ## v3.1.2 - 2026-09-11
 
 - Allow two concurrent main-page live-display viewers instead of one. This
