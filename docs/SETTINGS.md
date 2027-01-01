@@ -58,7 +58,11 @@ independently correct a missed daylight-saving transition while NTP is absent.
 
 ## Display and maintenance
 
-Display controls are on the Settings page and can be saved together without restarting. Time settings use **Save and reboot**. The page labels which changes require a reboot.
+Display controls are on the Settings page. Each change is saved and applied as soon as it is made, without restarting. Time settings use **Save and reboot**. The page labels which changes require a reboot.
+
+Brightness can be set to 1%, 5%, 10%, 15%, 20%, 40%, 60%, 80% or 100%. The percentages are approximate. The 1% level is below the MAX7219's own minimum, so the firmware also switches the display on and off rapidly.
+
+**Scheduled brightness** uses a different brightness between two times each day, for example 5% from 22:30 until 09:00. It is off by default, follows the clock's local time and may run past midnight. The normal brightness returns when the schedule ends. If both times are the same, the schedule does not run.
 
 Restart modes let you choose no scheduled restart, a daily restart or recovery for a large accepted NTP error. An active stopwatch postpones the scheduled restart.
 
